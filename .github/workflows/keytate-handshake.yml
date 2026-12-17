@@ -1,0 +1,50 @@
+# Keytate measurement in a fork only: proves the patched Apache's TLS handshake.
+# Not a proposal to upstream.
+name: keytate-handshake
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  handshake:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start the patched base image
+        run: |
+          docker build -t keytate-hs/httpd:fix --pull .
+          docker run -d --name hs -p 18443:443 \
+            -e HTTPD_SERVER_NAME=localhost -e HTTPD_SERVER_ADMIN=webmaster@example.com \
+            -e SSL_CERTIFICATE_FILE=/apache-cert.pem -e SSL_CERTIFICATE_KEY_FILE=/apache-key.pem \
+            keytate-hs/httpd:fix
+          for i in $(seq 1 60); do curl -sk -o /dev/null https://127.0.0.1:18443/ && break; sleep 1; done
+          docker exec hs sh -c 'openssl version; apache2 -v; grep -n Curves /etc/apache2/sites-available/000-default.conf'
+          docker logs hs
+      - name: Handshake from a Debian trixie (OpenSSL 3.5) client
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          docker run --rm --network host -v "$RUNNER_TEMP/out:/out" debian:trixie bash -c '
+            apt-get update -qq >/dev/null && apt-get install -y -qq openssl >/dev/null 2>&1
+            openssl version | tee /out/client-version.txt
+            echo "=== PQ-capable client: -groups X25519MLKEM768"
+            openssl s_client -connect 127.0.0.1:18443 -groups X25519MLKEM768 -brief </dev/null 2>&1 | tee /out/pq.txt
+            echo "=== classic-only client: -groups X25519"
+            openssl s_client -connect 127.0.0.1:18443 -groups X25519 -brief </dev/null 2>&1 | tee /out/classic-x25519.txt
+            echo "=== classic-only client: -groups P-256"
+            openssl s_client -connect 127.0.0.1:18443 -groups P-256 -brief </dev/null 2>&1 | tee /out/classic-p256.txt
+          '
+      - name: Verdict
+        run: |
+          cd "$RUNNER_TEMP/out"
+          grep -E "(group|Temp Key): X25519MLKEM768" pq.txt && echo "PQ: X25519MLKEM768 negotiated"
+          grep -q "CONNECTION ESTABLISHED" classic-x25519.txt && echo "classic X25519: connected"
+          grep -q "CONNECTION ESTABLISHED" classic-p256.txt && echo "classic P-256: connected"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: keytate-handshake
+          path: ${{ runner.temp }}/out
